@@ -1,6 +1,8 @@
 use crate::database::RlnDatabase;
 use crate::kv_store::SeaOrmKvStore;
 use amplify::s;
+use bitcoin::hashes::sha256::Hash as Sha256;
+use bitcoin::hashes::Hash;
 use bitcoin::io;
 use bitcoin::secp256k1::PublicKey;
 use futures::Future;
@@ -13,6 +15,7 @@ use lightning::routing::router::{
 use lightning::{
     onion_message::packet::OnionMessageContents,
     sign::KeysManager,
+    types::payment::{PaymentHash, PaymentPreimage},
     util::persist::KVStoreSync,
     util::ser::{Writeable, Writer},
 };
@@ -472,4 +475,30 @@ pub(crate) fn get_route(
     );
 
     route.ok()
+}
+
+pub(crate) fn validate_and_parse_payment_hash(
+    payment_hash_str: &str,
+) -> Result<PaymentHash, APIError> {
+    let payment_hash_vec = hex_str_to_vec(payment_hash_str);
+    if payment_hash_vec.is_none() || payment_hash_vec.as_ref().unwrap().len() != 32 {
+        return Err(APIError::InvalidPaymentHash(payment_hash_str.to_string()));
+    }
+    Ok(PaymentHash(payment_hash_vec.unwrap().try_into().unwrap()))
+}
+
+pub(crate) fn validate_and_parse_payment_preimage(
+    payment_preimage_str: &str,
+    payment_hash: &PaymentHash,
+) -> Result<PaymentPreimage, APIError> {
+    let preimage_vec = hex_str_to_vec(payment_preimage_str);
+    if preimage_vec.is_none() || preimage_vec.as_ref().unwrap().len() != 32 {
+        return Err(APIError::InvalidPaymentPreimage);
+    }
+    let preimage = PaymentPreimage(preimage_vec.unwrap().try_into().unwrap());
+    let computed_hash = PaymentHash(Sha256::hash(&preimage.0).to_byte_array());
+    if computed_hash != *payment_hash {
+        return Err(APIError::InvalidPaymentPreimage);
+    }
+    Ok(preimage)
 }
