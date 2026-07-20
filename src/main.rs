@@ -44,7 +44,7 @@ use crate::ldk::stop_ldk;
 use crate::routes::{
     address, asset_balance, asset_id_from_hex_bytes, asset_id_to_hex_bytes, asset_metadata, backup,
     btc_balance, change_password, check_indexer_url, check_proxy_endpoint, close_channel,
-    connect_peer, create_utxos, decode_ln_invoice, decode_rgb_invoice, disconnect_peer,
+    connect_peer, create_utxos, decode_ln_invoice, decode_rgb_invoice, decode_swapstring, disconnect_peer,
     estimate_fee, fail_transfers, get_asset_media, get_channel_id, get_payment, get_swap, inflate,
     init, invoice_status, issue_asset_cfa, issue_asset_ifa, issue_asset_nia, issue_asset_uda,
     keysend, list_assets, list_channels, list_payments, list_peers, list_swaps, list_transactions,
@@ -120,6 +120,7 @@ pub(crate) async fn app(args: UserArgs) -> Result<(Router, Arc<AppState>), AppEr
         .route("/createutxos", post(create_utxos))
         .route("/decodelninvoice", post(decode_ln_invoice))
         .route("/decodergbinvoice", post(decode_rgb_invoice))
+        .route("/decodeswapstring", post(decode_swapstring))
         .route("/disconnectpeer", post(disconnect_peer))
         .route("/estimatefee", post(estimate_fee))
         .route("/failtransfers", post(fail_transfers))

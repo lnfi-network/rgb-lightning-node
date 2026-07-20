@@ -22,8 +22,8 @@ responsibility for loss of funds or any other issue you may encounter.
 
 Also note that [rust-lightning] has been changed in order to support RGB
 channels,
-[here](https://github.com/RGB-Tools/rust-lightning/compare/v0.2...rgb)
-a comparison with `v0.2`, the version we applied the changes to.
+[here](https://github.com/RGB-Tools/rust-lightning/compare/v0.2.2...rgb)
+a comparison with `v0.2.2`, the version we applied the changes to.
 
 ## Install
 
@@ -132,7 +132,7 @@ When unlocking regtest nodes use the following local services:
 - bitcoind_rpc_username: user
 - bitcoind_rpc_password: password
 - bitcoind_rpc_host: localhost
-- bitcoind_rpc_port: 18433
+- bitcoind_rpc_port: 18443
 - indexer_url: 127.0.0.1:50001
 - proxy_endpoint: rpc://127.0.0.1:3000/json-rpc
 
@@ -140,7 +140,7 @@ To unlock a regtest nodes running in docker use the following local services:
 - bitcoind_rpc_username: user
 - bitcoind_rpc_password: password
 - bitcoind_rpc_host: bitcoind
-- bitcoind_rpc_port: 18433
+- bitcoind_rpc_port: 18443
 - indexer_url: electrs:50001
 - proxy_endpoint: rpc://proxy:3000/json-rpc
 
@@ -213,6 +213,7 @@ The node currently exposes the following APIs:
 - `/createutxos` (POST)
 - `/decodelninvoice` (POST)
 - `/decodergbinvoice` (POST)
+- `/decodeswapstring` (POST)
 - `/disconnectpeer` (POST)
 - `/estimatefee` (POST)
 - `/failtransfers` (POST)
@@ -267,7 +268,7 @@ available at https://rgb-tools.github.io/rgb-lightning-node.
 Otherwise a local copy can be exposed. To do so, from the project root, run:
 
 ```sh
-docker run -it \
+docker run --rm -it \
   -p 8246:8080 \
   -e SWAGGER_JSON=/var/specs/openapi.yaml \
   -v $PWD/openapi.yaml:/var/specs/openapi.yaml \
