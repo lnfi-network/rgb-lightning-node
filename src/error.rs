@@ -4,7 +4,9 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use rgb_lib::{BitcoinNetwork, Error as RgbLibError};
+#[cfg(feature = "block-sync")]
+use rgb_lib::BitcoinNetwork;
+use rgb_lib::Error as RgbLibError;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -44,8 +46,26 @@ pub enum APIError {
     #[error("Batch transfer cannot be set to failed status")]
     CannotFailBatchTransfer,
 
+    #[error("Cannot provide out-of-band ACK: {0}")]
+    CannotProvideOutOfBandAck(String),
+
+    #[error("Cannot provide out-of-band consignment: {0}")]
+    CannotProvideOutOfBandConsignment(String),
+
     #[error("Cannot call other APIs while node is changing state")]
     ChangingState,
+
+    #[error("Consignment file is empty")]
+    ConsignmentFileEmpty,
+
+    #[error("Consignment file has not been provided")]
+    ConsignmentFileNotProvided,
+
+    #[error("Consignment not found")]
+    ConsignmentNotFound,
+
+    #[error("The stored mnemonic is corrupted: {0}")]
+    CorruptedMnemonic(String),
 
     #[error("Another payment for this invoice is already in status {0}")]
     DuplicatePayment(String),
@@ -56,6 +76,7 @@ pub enum APIError {
     #[error("Failed to sync BDK: {0}")]
     FailedBdkSync(String),
 
+    #[cfg(feature = "block-sync")]
     #[error("Failed to connect to bitcoind client: {0}")]
     FailedBitcoindConnection(String),
 
@@ -134,6 +155,15 @@ pub enum APIError {
     #[error("Invalid channel ID")]
     InvalidChannelID,
 
+    #[error("Invalid consignment")]
+    InvalidConsignment,
+
+    #[error("Invalid description: {0}")]
+    InvalidDescription(String),
+
+    #[error("Invalid description hash: {0}")]
+    InvalidDescriptionHash(String),
+
     #[error("Invalid details: {0}")]
     InvalidDetails(String),
 
@@ -188,9 +218,6 @@ pub enum APIError {
     #[error("Invalid precision: {0}")]
     InvalidPrecision(String),
 
-    #[error("Invalid proxy endpoint")]
-    InvalidProxyEndpoint,
-
     #[error("Invalid proxy protocol version: {0}")]
     InvalidProxyProtocol(String),
 
@@ -230,6 +257,8 @@ pub enum APIError {
     #[error("Invalid transport endpoints: {0}")]
     InvalidTransportEndpoints(String),
 
+    #[error("Invalid txid: {0}")]
+    InvalidTxid(String),
     #[error("Invalid webhook URL: {0}")]
     InvalidWebhookUrl(String),
 
@@ -257,6 +286,7 @@ pub enum APIError {
     #[error("Network error: {0}")]
     Network(String),
 
+    #[cfg(feature = "block-sync")]
     #[error("The network of the given bitcoind ({0}) doesn't match the node's chain ({1})")]
     NetworkMismatch(String, BitcoinNetwork),
 
@@ -321,16 +351,16 @@ pub enum APIError {
     WrongPassword,
 }
 
+pub(crate) fn error_name(e: &impl std::error::Error) -> String {
+    format!("{e:?}")
+        .chars()
+        .take_while(|c| c.is_alphanumeric() || *c == '_')
+        .collect()
+}
+
 impl APIError {
-    fn name(&self) -> String {
-        format!("{self:?}")
-            .split('(')
-            .next()
-            .unwrap()
-            .split(" {")
-            .next()
-            .unwrap()
-            .to_string()
+    pub(crate) fn name(&self) -> String {
+        error_name(self)
     }
 }
 
@@ -354,6 +384,12 @@ impl From<RgbLibError> for APIError {
             RgbLibError::BatchTransferNotFound { .. } => APIError::BatchTransferNotFound,
             RgbLibError::CannotEstimateFees => APIError::CannotEstimateFees,
             RgbLibError::CannotFailBatchTransfer => APIError::CannotFailBatchTransfer,
+            RgbLibError::CannotProvideOutOfBandAck { details } => {
+                APIError::CannotProvideOutOfBandAck(details)
+            }
+            RgbLibError::CannotProvideOutOfBandConsignment { details } => {
+                APIError::CannotProvideOutOfBandConsignment(details)
+            }
             RgbLibError::EmptyFile { .. } => APIError::MediaFileEmpty,
             RgbLibError::FailedBdkSync { details } => APIError::FailedBdkSync(details),
             RgbLibError::FailedBroadcast { details } => APIError::FailedBroadcast(details),
@@ -434,10 +470,11 @@ impl From<RgbLibError> for APIError {
     }
 }
 
-impl IntoResponse for APIError {
-    fn into_response(self) -> Response {
-        let (status, error, name) = match self {
-            APIError::FailedClosingChannel(_)
+impl APIError {
+    fn status_code(&self) -> StatusCode {
+        match self {
+            APIError::CorruptedMnemonic(_)
+            | APIError::FailedClosingChannel(_)
             | APIError::FailedInvoiceCreation(_)
             | APIError::FailedIssuingAsset(_)
             | APIError::FailedKeysCreation(_, _)
@@ -446,12 +483,13 @@ impl IntoResponse for APIError {
             | APIError::FailedPeerDisconnection(_)
             | APIError::FailedSendingOnionMessage(_)
             | APIError::IO(_)
-            | APIError::Unexpected(_) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                self.to_string(),
-                self.name(),
-            ),
+            | APIError::Unexpected(_) => StatusCode::INTERNAL_SERVER_ERROR,
             APIError::AnchorsRequired
+            | APIError::CannotProvideOutOfBandAck(_)
+            | APIError::CannotProvideOutOfBandConsignment(_)
+            | APIError::ConsignmentFileEmpty
+            | APIError::ConsignmentFileNotProvided
+            | APIError::ConsignmentNotFound
             | APIError::ExpiredSwapOffer
             | APIError::IncompleteRGBInfo
             | APIError::InvalidAddress(_)
@@ -465,6 +503,9 @@ impl IntoResponse for APIError {
             | APIError::InvalidBackupPath
             | APIError::InvalidBiscuitToken
             | APIError::InvalidChannelID
+            | APIError::InvalidConsignment
+            | APIError::InvalidDescription(_)
+            | APIError::InvalidDescriptionHash(_)
             | APIError::InvalidDetails(_)
             | APIError::InvalidEstimationBlocks
             | APIError::InvalidExpiration
@@ -494,15 +535,14 @@ impl IntoResponse for APIError {
             | APIError::InvalidTlvType(_)
             | APIError::InvalidTransportEndpoint(_)
             | APIError::InvalidTransportEndpoints(_)
+            | APIError::InvalidTxid(_)
             | APIError::InvalidWebhookUrl(_)
             | APIError::MediaFileEmpty
             | APIError::MediaFileNotProvided
             | APIError::MissingSwapPaymentPreimage
             | APIError::OutputBelowDustLimit
-            | APIError::UnsupportedBackupVersion { .. } => {
-                (StatusCode::BAD_REQUEST, self.to_string(), self.name())
-            }
-            APIError::WrongPassword => (StatusCode::UNAUTHORIZED, self.to_string(), self.name()),
+            | APIError::UnsupportedBackupVersion { .. } => StatusCode::BAD_REQUEST,
+            APIError::WrongPassword => StatusCode::UNAUTHORIZED,
             APIError::AllocationsAlreadyAvailable
             | APIError::AlreadyInitialized
             | APIError::AlreadyUnlocked
@@ -514,19 +554,16 @@ impl IntoResponse for APIError {
             | APIError::ChangingState
             | APIError::DuplicatePayment(_)
             | APIError::FailedBdkSync(_)
-            | APIError::FailedBitcoindConnection(_)
             | APIError::FailedBroadcast(_)
             | APIError::FailedPeerConnection
             | APIError::InsufficientAssets
             | APIError::InsufficientCapacity(_)
             | APIError::InsufficientFunds(_)
             | APIError::InvalidIndexer(_)
-            | APIError::InvalidProxyEndpoint
             | APIError::InvalidProxyProtocol(_)
             | APIError::LockedNode
             | APIError::MaxFeeExceeded(_)
             | APIError::MinFeeNotMet(_)
-            | APIError::NetworkMismatch(_, _)
             | APIError::NoAvailableUtxos
             | APIError::NoRoute
             | APIError::NotInitialized
@@ -541,28 +578,31 @@ impl IntoResponse for APIError {
             | APIError::UnlockedNode
             | APIError::UnsupportedInflation(_)
             | APIError::UnsupportedLayer1(_)
-            | APIError::UnsupportedTransportType => {
-                (StatusCode::FORBIDDEN, self.to_string(), self.name())
+            | APIError::UnsupportedTransportType => StatusCode::FORBIDDEN,
+            #[cfg(feature = "block-sync")]
+            APIError::FailedBitcoindConnection(_) | APIError::NetworkMismatch(_, _) => {
+                StatusCode::FORBIDDEN
             }
-            APIError::Network(_) | APIError::NoValidTransportEndpoint => (
-                StatusCode::SERVICE_UNAVAILABLE,
-                self.to_string(),
-                self.name(),
-            ),
-        };
+            APIError::Network(_) | APIError::NoValidTransportEndpoint => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
+        }
+    }
+}
 
-        let error = error.replace("\n", " ");
+impl IntoResponse for APIError {
+    fn into_response(self) -> Response {
+        let status = self.status_code();
+        let error = self.to_string().replace("\n", " ");
+        let name = self.name();
 
         tracing::error!("APIError: {error}");
 
-        let body = Json(
-            serde_json::to_value(APIErrorResponse {
-                error,
-                code: status.as_u16(),
-                name,
-            })
-            .unwrap(),
-        );
+        let body = Json(APIErrorResponse {
+            error,
+            code: status.as_u16(),
+            name,
+        });
 
         (status, body).into_response()
     }

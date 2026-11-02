@@ -1,6 +1,8 @@
 use amplify::s;
+use bitcoin::hashes::Hash;
 use bitcoin::io;
 use bitcoin::secp256k1::PublicKey;
+use bitcoin::Txid;
 use futures::Future;
 use lightning::ln::channel_state::ChannelDetails;
 use lightning::ln::types::ChannelId;
@@ -13,8 +15,8 @@ use lightning::{
     sign::KeysManager,
     util::ser::{Writeable, Writer},
 };
+use lightning_invoice::{Bolt11Invoice, Bolt11InvoiceDescriptionRef};
 use lightning_persister::fs_store::FilesystemStore;
-use magic_crypt::{new_magic_crypt, MagicCryptTrait};
 use rgb_lib::{bdk_wallet::keys::bip39::Mnemonic, BitcoinNetwork, ContractId};
 use std::{
     collections::HashSet,
@@ -30,8 +32,10 @@ use std::{
 use tokio::sync::{Mutex as TokioMutex, MutexGuard as TokioMutexGuard};
 use tokio_util::sync::CancellationToken;
 
+use crate::crypto::{decrypt_mnemonic, encrypt_mnemonic};
 use crate::ldk::{ChannelIdsMap, Router, WebhookStorage};
 use crate::rgb::{get_rgb_channel_info_optional, RgbLibWalletWrapper};
+use crate::rgb_file_transfer::RgbFileTransferHandler;
 use crate::routes::{DEFAULT_FINAL_CLTV_EXPIRY_DELTA, HTLC_MIN_MSAT};
 use crate::{
     args::UserArgs,
@@ -46,13 +50,11 @@ use crate::{
 
 pub(crate) const LDK_DIR: &str = ".ldk";
 pub(crate) const LOGS_DIR: &str = "logs";
+// the test suite drives a local electrs instance over the electrum protocol
+#[cfg(all(test, feature = "electrum"))]
 pub(crate) const ELECTRUM_URL_REGTEST: &str = "127.0.0.1:50001";
-pub(crate) const ELECTRUM_URL_SIGNET: &str = "ssl://electrum.iriswallet.com:50033";
-pub(crate) const ELECTRUM_URL_TESTNET: &str = "ssl://electrum.iriswallet.com:50013";
-pub(crate) const ELECTRUM_URL_TESTNET4: &str = "ssl://electrum.iriswallet.com:50053";
-pub(crate) const ELECTRUM_URL_MAINNET: &str = "ssl://electrum.iriswallet.com:50003";
+#[cfg(all(test, feature = "electrum"))]
 pub(crate) const PROXY_ENDPOINT_LOCAL: &str = "rpc://127.0.0.1:3000/json-rpc";
-pub(crate) const PROXY_ENDPOINT_PUBLIC: &str = "rpcs://proxy.iriswallet.com/0.2/json-rpc";
 const PASSWORD_MIN_LENGTH: u8 = 8;
 
 pub(crate) struct AppState {
@@ -67,13 +69,17 @@ pub(crate) struct AppState {
 
 impl AppState {
     pub(crate) fn get_changing_state(&self) -> MutexGuard<'_, bool> {
-        self.changing_state.lock().unwrap()
+        self.changing_state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) // propagate the poison
     }
 
     pub(crate) fn get_ldk_background_services(
         &self,
     ) -> MutexGuard<'_, Option<LdkBackgroundServices>> {
-        self.ldk_background_services.lock().unwrap()
+        self.ldk_background_services
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) // propagate the poison
     }
 
     pub(crate) async fn get_unlocked_app_state(
@@ -90,6 +96,9 @@ pub(crate) struct StaticState {
     pub(crate) ldk_data_dir: PathBuf,
     pub(crate) logger: Arc<FilesystemLogger>,
     pub(crate) max_media_upload_size_mb: u16,
+    pub(crate) max_aggregated_media_size_per_channel_mb: u16,
+    pub(crate) max_pending_consignments: usize,
+    pub(crate) max_media_files_per_channel: usize,
 }
 
 pub(crate) struct UnlockedAppState {
@@ -101,6 +110,7 @@ pub(crate) struct UnlockedAppState {
     pub(crate) onion_messenger: Arc<OnionMessenger>,
     pub(crate) outbound_payments: Arc<Mutex<OutboundPaymentInfoStorage>>,
     pub(crate) peer_manager: Arc<PeerManager>,
+    pub(crate) rgb_file_transfer_handler: Arc<RgbFileTransferHandler>,
     pub(crate) fs_store: Arc<FilesystemStore>,
     pub(crate) bump_tx_event_handler: Arc<BumpTxEventHandler>,
     pub(crate) maker_swaps: Arc<Mutex<SwapMap>>,
@@ -110,7 +120,6 @@ pub(crate) struct UnlockedAppState {
     pub(crate) output_sweeper: Arc<OutputSweeper>,
     pub(crate) channel_ids_map: Arc<Mutex<ChannelIdsMap>>,
     pub(crate) webhook_subscriptions: Arc<Mutex<WebhookStorage>>,
-    pub(crate) proxy_endpoint: String,
 }
 
 impl UnlockedAppState {
@@ -177,15 +186,18 @@ pub(crate) fn check_password_validity(
     storage_dir_path: &Path,
 ) -> Result<Mnemonic, APIError> {
     let mnemonic_path = get_mnemonic_path(storage_dir_path);
-    if let Ok(encrypted_mnemonic) = fs::read_to_string(mnemonic_path) {
-        let mcrypt = new_magic_crypt!(password, 256);
-        let mnemonic_str = mcrypt
-            .decrypt_base64_to_string(encrypted_mnemonic)
-            .map_err(|_| APIError::WrongPassword)?;
-        Ok(Mnemonic::from_str(&mnemonic_str).expect("valid mnemonic"))
-    } else {
-        Err(APIError::NotInitialized)
-    }
+    let encrypted_mnemonic = match fs::read_to_string(&mnemonic_path) {
+        Ok(encrypted_mnemonic) => encrypted_mnemonic,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(APIError::NotInitialized),
+        Err(e) => return Err(APIError::IO(e)),
+    };
+    let mnemonic_str = decrypt_mnemonic(password, encrypted_mnemonic.trim())?;
+    Mnemonic::from_str(&mnemonic_str)
+        .map_err(|e| APIError::CorruptedMnemonic(format!("invalid mnemonic: {e}")))
+}
+
+pub(crate) fn check_asset_id(asset_id: &str) -> Result<ContractId, APIError> {
+    ContractId::from_str(asset_id).map_err(|_| APIError::InvalidAssetID(asset_id.to_string()))
 }
 
 pub(crate) fn check_channel_id(channel_id_str: &str) -> Result<ChannelId, APIError> {
@@ -199,11 +211,23 @@ pub(crate) fn check_channel_id(channel_id_str: &str) -> Result<ChannelId, APIErr
     }
 }
 
+pub(crate) fn check_media_digest(digest: &str) -> Result<String, APIError> {
+    let digest = digest.to_lowercase();
+    match hex_str_to_vec(&digest) {
+        Some(bytes) if bytes.len() == 32 => Ok(digest),
+        _ => Err(APIError::InvalidMediaDigest),
+    }
+}
+
 pub(crate) fn check_port_is_available(port: u16) -> Result<(), AppError> {
     if TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], port))).is_ok() {
         return Err(AppError::UnavailablePort(port));
     }
     Ok(())
+}
+
+pub(crate) fn check_txid(txid: &str) -> Result<Txid, APIError> {
+    Txid::from_str(txid).map_err(|_| APIError::InvalidTxid(txid.to_string()))
 }
 
 pub(crate) fn get_mnemonic_path(storage_dir_path: &Path) -> PathBuf {
@@ -215,18 +239,10 @@ pub(crate) fn encrypt_and_save_mnemonic(
     mnemonic: String,
     mnemonic_path: &Path,
 ) -> Result<(), APIError> {
-    let mcrypt = new_magic_crypt!(password, 256);
-    let encrypted_mnemonic = mcrypt.encrypt_str_to_base64(mnemonic);
-    match fs::write(mnemonic_path, encrypted_mnemonic) {
-        Ok(()) => {
-            tracing::info!("Created a new wallet");
-            Ok(())
-        }
-        Err(e) => Err(APIError::FailedKeysCreation(
-            mnemonic_path.to_string_lossy().to_string(),
-            e.to_string(),
-        )),
-    }
+    let encrypted_mnemonic = encrypt_mnemonic(&password, &mnemonic)?;
+    fs::write(mnemonic_path, encrypted_mnemonic).map_err(|e| {
+        APIError::FailedKeysCreation(mnemonic_path.to_string_lossy().to_string(), e.to_string())
+    })
 }
 
 pub(crate) async fn connect_peer_if_necessary(
@@ -263,6 +279,16 @@ pub(crate) async fn do_connect_peer(
             }
         }
         None => Err(APIError::FailedPeerConnection),
+    }
+}
+
+pub(crate) fn description_fields(invoice: &Bolt11Invoice) -> (Option<String>, Option<[u8; 32]>) {
+    match invoice.description() {
+        Bolt11InvoiceDescriptionRef::Direct(description) => {
+            let description = description.to_string();
+            ((!description.is_empty()).then_some(description), None)
+        }
+        Bolt11InvoiceDescriptionRef::Hash(hash) => (None, Some(hash.0.to_byte_array())),
     }
 }
 
@@ -314,7 +340,10 @@ where
         let result = fut.await;
         let _ = tx.send(result);
     });
-    rx.await.unwrap()
+    // the sender is only dropped without sending if the spawned task panicked, in which case the
+    // panic hook has already logged the cause and started the shutdown
+    rx.await
+        .expect("request task panicked, see the preceding panic for the cause")
 }
 
 pub(crate) fn parse_peer_info(
@@ -359,6 +388,9 @@ pub(crate) async fn start_daemon(args: &UserArgs) -> Result<Arc<AppState>, AppEr
         ldk_data_dir,
         logger,
         max_media_upload_size_mb: args.max_media_upload_size_mb,
+        max_aggregated_media_size_per_channel_mb: args.max_aggregated_media_size_per_channel_mb,
+        max_pending_consignments: args.max_pending_consignments,
+        max_media_files_per_channel: args.max_media_files_per_channel,
     });
 
     let app_state = Arc::new(AppState {
